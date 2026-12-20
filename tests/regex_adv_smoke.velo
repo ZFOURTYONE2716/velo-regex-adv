@@ -1,0 +1,25 @@
+// regex-adv behavior on the documented syntax: spans, captures, replace.
+import "../src/regex_adv.velo"
+
+dfn show(m: AdvMatch) -> Str:
+    if not m.ok:
+        return "none"
+    return str(m.start) + ".." + str(m.end)
+
+var m1 = adv_match("(\\w+)@(\\w+)", "mail budi@example")
+println(show(m1) + " g1=" + adv_group_text(m1, 1) + " g2=" + adv_group_text(m1, 2))
+var m2 = adv_match("(?<user>[a-z]+)-(?<num>[0-9]+)", "id abc-123 x")
+println(show(m2) + " num=" + adv_group_text(m2, 2))
+println(adv_replace("([0-9]+)", "a1b22", "<$1>"))
+println(adv_replace("(?<n>[0-9]+)", "a1b22", "[${n}]"))
+println("lazy " + show(adv_match("a.*?b", "xa1b2b")))
+println("greedy " + show(adv_match("a.*b", "xa1b2b")))
+println("lookbehind " + show(adv_match("(?<=@)[a-z]+", "budi@example")))
+println("negbehind " + show(adv_match("(?<!@)[a-z]+$", "budi@example")))
+println("lookahead " + show(adv_match("(?=world)world", "hello world")))
+println("backref " + show(adv_match("(a)\\1", "xxaa")))
+println("wordb " + show(adv_match("\\bworld\\b", "hello world!")))
+println("icase " + show(adv_match("(?i)HELLO", "say hello")))
+println("rep-greedy " + show(adv_match("x{2,3}", "axxxx")))
+println("rep-lazy " + show(adv_match("x{2,3}?", "axxxx")))
+println("all " + str(len(adv_find_all("[0-9]+", "a1 b22 c333"))))

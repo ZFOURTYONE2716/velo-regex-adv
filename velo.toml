@@ -1,0 +1,6 @@
+[package]
+name = "regex-adv"
+version = "0.1.0"
+description = "Backtracking regular expressions with captures, lookaround and backreferences, pure Velo."
+type = "lib"
+src = "src"

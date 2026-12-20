@@ -1,0 +1,734 @@
+// Advanced regular expressions for Velocode: a backtracking engine with
+// capture groups, lazy quantifiers, lookaround and backreferences.
+//
+// Syntax (a superset of std:regex):
+//   literal   a byte, or \. \* \\ ... (any escaped punctuation)
+//   .         any byte except newline
+//   class     [a-z0-9_], [^abc], \d \D \w \W \s \S
+//   anchors   ^ (start of text), $ (end of text), \b word boundary
+//   groups    ( ... ) capturing, (?: ... ) non-capturing, (?<name> ... )
+//   look      (?= ... ) (?! ... ), (?<= ... ) (?<! ... )
+//   backref   \1 ... \9, \k<name>
+//   repeat    *  +  ?  {n}  {n,}  {n,m}   (append ? for the lazy form)
+//   flags     (?i) switches case-insensitive matching from that point on
+//
+// Backtracking can be exponential on adversarial input, so every match runs
+// under a step budget (AdVM_STEPS by default) and gives up when exhausted.
+//
+//   var m = adv_match("(\\w+)@(\\w+)", "mail budi@example")
+//   if m.ok:
+//       println(adv_group_text(m, 1))  // "budi"
+
+const AD_CHAR = 1
+const AD_ANY = 2
+const AD_CLASS = 3
+const AD_SPLIT = 4
+const AD_JMP = 5
+const AD_SAVE = 6
+const AD_MATCH = 7
+const AD_BOL = 8
+const AD_EOL = 9
+const AD_BREF = 10
+const AD_LA = 11
+const AD_NLA = 12
+const AD_LB = 13
+const AD_NLB = 14
+const AD_LEND = 15
+const AD_WORDB = 16
+const AD_NWORDB = 17
+
+const AD_MAX_PROG = 4000
+const AdVM_STEPS = 400000
+
+// AdvCg is the compiled program plus the parser state. Every field is an
+// array so mutations propagate through the recursive functions.
+struct AdvCg:
+    op: [Int]
+    arg: [Int]
+    arg2: [Int]
+    cls: [Str]
+    clsI: [Int]        // 1 when the class was built under (?i)
+    names: [Str]
+    pos: [Int]
+    err: [Int]
+    ngroups: [Int]
+    pat: Str
+    ci: [Int]          // current case-insensitive flag
+
+// AdvMatch is one match: the span plus the capture slots (start, end per
+// group; group 0 is the whole match).
+struct AdvMatch:
+    ok: Bool
+    start: Int
+    end: Int
+    caps: [Int]
+    names: [Str]
+    src: Str
+
+dfn adv_none() -> AdvMatch:
+    return AdvMatch(false, 0, 0, make_array(0, 0), make_array(0, ""), "")
+
+dfn adv_new(pat: Str) -> AdvCg:
+    return AdvCg(make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(1, 0), make_array(1, 0), make_array(1, 1), pat, make_array(1, 0))
+
+dfn adv_peek(g: AdvCg) -> Int:
+    if g.pos[0] >= len(g.pat):
+        return 0 - 1
+    return g.pat[g.pos[0]]
+
+dfn adv_emit(g: AdvCg, op: Int, a: Int, b: Int) -> Int:
+    if len(g.op) >= AD_MAX_PROG:
+        g.err[0] = 1
+    push(g.op, op)
+    push(g.arg, a)
+    push(g.arg2, b)
+    return len(g.op) - 1
+
+// --- classes ---
+
+dfn adv_lower(c: Int) -> Int:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+// adv_class_has tests a byte against a class spec; fold is (?i).
+dfn adv_class_has(spec: Str, ch: Int, fold: Int) -> Bool:
+    var neg = false
+    var at = 0
+    if len(spec) > 0 and spec[0] == 94:
+        neg = true
+        at = 1
+    var hit = false
+    while at < len(spec):
+        var lo = spec[at]
+        var hi = lo
+        if at + 2 < len(spec) and spec[at + 1] == 45:
+            hi = spec[at + 2]
+            at = at + 2
+        if ch >= lo and ch <= hi:
+            hit = true
+        if fold != 0:
+            if adv_lower(ch) >= lo and adv_lower(ch) <= hi:
+                hit = true
+            if ch >= lo and ch <= hi:
+                hit = true
+            var up = ch
+            if ch >= 97 and ch <= 122:
+                up = ch - 32
+            if up >= lo and up <= hi:
+                hit = true
+        at = at + 1
+    if neg:
+        return not hit
+    return hit
+
+// --- compilation ---
+
+dfn adv_alt(g: AdvCg) -> Unit:
+    var splitAt = adv_emit(g, AD_SPLIT, 0, 0)
+    g.arg[splitAt] = splitAt + 1
+    g.arg2[splitAt] = splitAt + 1
+    adv_seq(g)
+    if adv_peek(g) == 124:
+        g.pos[0] = g.pos[0] + 1
+        var jmpAt = adv_emit(g, AD_JMP, 0, 0)
+        g.arg[splitAt] = splitAt + 1
+        g.arg2[splitAt] = len(g.op)
+        adv_alt(g)
+        g.arg[jmpAt] = len(g.op)
+
+dfn adv_seq(g: AdvCg) -> Unit:
+    while true:
+        var c = adv_peek(g)
+        if c == 0 - 1 or c == 124 or c == 41:
+            return
+        adv_piece(g)
+
+dfn adv_atom(g: AdvCg) -> Unit:
+    var c = adv_peek(g)
+    if c == 40:
+        adv_group(g)
+        return
+    if c == 91:
+        adv_class(g)
+        return
+    if c == 46:
+        g.pos[0] = g.pos[0] + 1
+        adv_emit(g, AD_ANY, 0, 0)
+        return
+    if c == 94:
+        g.pos[0] = g.pos[0] + 1
+        adv_emit(g, AD_BOL, 0, 0)
+        return
+    if c == 36:
+        g.pos[0] = g.pos[0] + 1
+        adv_emit(g, AD_EOL, 0, 0)
+        return
+    if c == 92:
+        g.pos[0] = g.pos[0] + 1
+        adv_escape(g)
+        return
+    g.pos[0] = g.pos[0] + 1
+    adv_emit(g, AD_CHAR, c, g.ci[0])
+
+// adv_escape compiles the atom after a backslash.
+dfn adv_escape(g: AdvCg) -> Unit:
+    var c = adv_peek(g)
+    if c == 0 - 1:
+        g.err[0] = 1
+        return
+    g.pos[0] = g.pos[0] + 1
+    if c >= 49 and c <= 57:
+        adv_emit(g, AD_BREF, c - 48, 0)
+        return
+    if c == 107:                      // \k<name>
+        if adv_peek(g) == 60:
+            g.pos[0] = g.pos[0] + 1
+            var name = adv_take_name(g)
+            adv_emit(g, AD_BREF, adv_group_index(g, name), 0)
+            return
+        g.err[0] = 1
+        return
+    if c == 98:
+        adv_emit(g, AD_WORDB, 0, 0)
+        return
+    if c == 66:
+        adv_emit(g, AD_NWORDB, 0, 0)
+        return
+    if c == 100 or c == 68 or c == 119 or c == 87 or c == 115 or c == 83:
+        push(g.cls, adv_escape_spec(c))
+        push(g.clsI, g.ci[0])
+        adv_emit(g, AD_CLASS, len(g.cls) - 1, 0)
+        return
+    adv_emit(g, AD_CHAR, c, g.ci[0])
+
+dfn adv_escape_spec(c: Int) -> Str:
+    if c == 100:
+        return "0-9"
+    if c == 68:
+        return "^0-9"
+    if c == 119:
+        return "a-zA-Z0-9_"
+    if c == 87:
+        return "^a-zA-Z0-9_"
+    if c == 115:
+        return " \t\r\n" + str_from_bytes([12, 11])
+    return "^ \t\r\n" + str_from_bytes([12, 11])
+
+// adv_class compiles [...] starting at '['.
+dfn adv_class(g: AdvCg) -> Unit:
+    g.pos[0] = g.pos[0] + 1
+    var spec: [Int] = make_array(0, 0)
+    if adv_peek(g) == 94:
+        push(spec, 94)
+        g.pos[0] = g.pos[0] + 1
+    var first = true
+    while true:
+        var c = adv_peek(g)
+        if c == 0 - 1:
+            g.err[0] = 1
+            return
+        if c == 93 and not first:
+            g.pos[0] = g.pos[0] + 1
+            push(g.cls, str_from_bytes(spec))
+            push(g.clsI, g.ci[0])
+            adv_emit(g, AD_CLASS, len(g.cls) - 1, 0)
+            return
+        first = false
+        g.pos[0] = g.pos[0] + 1
+        if c == 92 and adv_peek(g) != 0 - 1:
+            var e = adv_peek(g)
+            g.pos[0] = g.pos[0] + 1
+            if e == 100 or e == 68 or e == 119 or e == 87 or e == 115 or e == 83:
+                var es = adv_escape_spec(e)
+                var k = 0
+                while k < len(es):
+                    push(spec, es[k])
+                    k = k + 1
+            else:
+                push(spec, e)
+        else:
+            push(spec, c)
+
+// adv_group compiles ( ... ), (?: ... ), (?<name> ... ), (?= ... ), (?! ... ),
+// (?<= ... ), (?<! ... ) and the (?i) flag.
+dfn adv_group(g: AdvCg) -> Unit:
+    g.pos[0] = g.pos[0] + 1
+    var kind = 0                      // 0 capturing, 1 non, 2 named, 3 look
+    var look = 0
+    var lookneg = false
+    var behind = false
+    var name = ""
+    if adv_peek(g) == 63:
+        g.pos[0] = g.pos[0] + 1
+        var c = adv_peek(g)
+        if c == 58:                   // (?:)
+            g.pos[0] = g.pos[0] + 1
+            kind = 1
+        else:
+            if c == 105:              // (?i) or (?i: ... )
+                g.pos[0] = g.pos[0] + 1
+                g.ci[0] = 1
+                if adv_peek(g) == 58:
+                    g.pos[0] = g.pos[0] + 1
+                    kind = 1
+                else:
+                    if adv_peek(g) == 41:
+                        g.pos[0] = g.pos[0] + 1
+                    return
+            else:
+                if c == 61 or c == 33:  // (?=) (?!)
+                    g.pos[0] = g.pos[0] + 1
+                    kind = 3
+                    look = 1
+                    if c == 33:
+                        lookneg = true
+                else:
+                    if c == 60:       // (?<=) (?<!), (?<name>)
+                        g.pos[0] = g.pos[0] + 1
+                        var c2 = adv_peek(g)
+                        if c2 == 61 or c2 == 33:
+                            g.pos[0] = g.pos[0] + 1
+                            kind = 3
+                            look = 1
+                            behind = true
+                            if c2 == 33:
+                                lookneg = true
+                        else:
+                            kind = 2
+                            name = adv_take_name(g)
+                    else:
+                        g.err[0] = 1
+                        return
+    var slot = 0
+    if kind == 0 or kind == 2:
+        slot = g.ngroups[0]
+        g.ngroups[0] = g.ngroups[0] + 1
+        push(g.names, name)
+        adv_emit(g, AD_SAVE, slot * 2, 0)
+    var laAt = 0
+    if kind == 3:
+        if behind:
+            if lookneg:
+                laAt = adv_emit(g, AD_NLB, 0, 0)
+            else:
+                laAt = adv_emit(g, AD_LB, 0, 0)
+        else:
+            if lookneg:
+                laAt = adv_emit(g, AD_NLA, 0, 0)
+            else:
+                laAt = adv_emit(g, AD_LA, 0, 0)
+    adv_alt(g)
+    if adv_peek(g) == 41:
+        g.pos[0] = g.pos[0] + 1
+    else:
+        g.err[0] = 1
+    if kind == 3:
+        adv_emit(g, AD_LEND, 0, 0)
+        g.arg[laAt] = len(g.op)
+        g.arg2[laAt] = laAt + 1
+    if kind == 0 or kind == 2:
+        adv_emit(g, AD_SAVE, slot * 2 + 1, 0)
+
+// adv_take_name reads a group name up to '>'.
+dfn adv_take_name(g: AdvCg) -> Str:
+    var name = ""
+    while adv_peek(g) != 62 and adv_peek(g) != 0 - 1:
+        name = name + str_from_bytes([g.pat[g.pos[0]]])
+        g.pos[0] = g.pos[0] + 1
+    if adv_peek(g) == 62:
+        g.pos[0] = g.pos[0] + 1
+    else:
+        g.err[0] = 1
+    return name
+
+dfn adv_group_index(g: AdvCg, name: Str) -> Int:
+    var i = 0
+    while i < len(g.names):
+        if g.names[i] == name:
+            return i
+        i = i + 1
+    g.err[0] = 1
+    return 0
+
+// adv_piece compiles an atom and applies one (possibly lazy) quantifier.
+dfn adv_piece(g: AdvCg) -> Unit:
+    var atomStart = g.pos[0]
+    var splitAt = adv_emit(g, AD_SPLIT, 0, 0)
+    g.arg[splitAt] = splitAt + 1
+    g.arg2[splitAt] = splitAt + 1
+    adv_atom(g)
+    var c = adv_peek(g)
+    var lazy = false
+    if c == 42 or c == 43 or c == 63 or c == 123:
+        if c == 123:
+            // look ahead for the lazy marker after {n,m}
+            var q = g.pos[0] + 1
+            while q < len(g.pat) and g.pat[q] != 125:
+                q = q + 1
+            if q + 1 < len(g.pat) and g.pat[q + 1] == 63:
+                lazy = true
+        else:
+            if g.pos[0] + 1 < len(g.pat) and g.pat[g.pos[0] + 1] == 63:
+                lazy = true
+        if lazy and c != 123:
+            g.pos[0] = g.pos[0] + 1
+    if c == 42:                       // *
+        g.pos[0] = g.pos[0] + 1
+        var j = adv_emit(g, AD_JMP, splitAt, 0)
+        g.arg[splitAt] = splitAt + 1
+        g.arg2[splitAt] = len(g.op)
+        if lazy:
+            g.arg[splitAt] = len(g.op)
+            g.arg2[splitAt] = splitAt + 1
+        return
+    if c == 43:                       // +
+        g.pos[0] = g.pos[0] + 1
+        var sp = adv_emit(g, AD_SPLIT, splitAt + 1, 0)
+        g.arg2[sp] = len(g.op)
+        g.arg[splitAt] = splitAt + 1
+        g.arg2[splitAt] = splitAt + 1
+        if lazy:
+            g.arg[sp] = len(g.op)
+            g.arg2[sp] = splitAt + 1
+        return
+    if c == 63:                       // ?
+        g.pos[0] = g.pos[0] + 1
+        g.arg[splitAt] = splitAt + 1
+        g.arg2[splitAt] = len(g.op)
+        if lazy:
+            g.arg[splitAt] = len(g.op)
+            g.arg2[splitAt] = splitAt + 1
+        return
+    if c == 123:
+        adv_repeat(g, atomStart, splitAt, lazy)
+
+// adv_repeat expands {n,m} by re-parsing the atom.
+dfn adv_repeat(g: AdvCg, atomStart: Int, splitAt: Int, lazy: Bool) -> Unit:
+    g.arg[splitAt] = splitAt + 1
+    g.arg2[splitAt] = splitAt + 1
+    g.pos[0] = g.pos[0] + 1
+    var n = 0
+    var hasN = false
+    while adv_peek(g) >= 48 and adv_peek(g) <= 57:
+        n = n * 10 + (adv_peek(g) - 48)
+        hasN = true
+        g.pos[0] = g.pos[0] + 1
+    var m = n
+    var unbounded = false
+    if adv_peek(g) == 44:
+        g.pos[0] = g.pos[0] + 1
+        if adv_peek(g) >= 48 and adv_peek(g) <= 57:
+            m = 0
+            while adv_peek(g) >= 48 and adv_peek(g) <= 57:
+                m = m * 10 + (adv_peek(g) - 48)
+                g.pos[0] = g.pos[0] + 1
+        else:
+            unbounded = true
+    if adv_peek(g) == 125:
+        g.pos[0] = g.pos[0] + 1
+        if adv_peek(g) == 63:
+            g.pos[0] = g.pos[0] + 1
+    else:
+        g.err[0] = 1
+        return
+    if not hasN and not unbounded:
+        g.err[0] = 1
+        return
+    if m > 64 or n > 64:
+        g.err[0] = 1
+        return
+    var after = g.pos[0]
+    // the first copy is already compiled
+    var i = 1
+    while i < n:
+        g.pos[0] = atomStart
+        adv_atom(g)
+        i = i + 1
+    if unbounded:
+        var s2 = adv_emit(g, AD_SPLIT, 0, 0)
+        g.pos[0] = atomStart
+        adv_atom(g)
+        var j2 = adv_emit(g, AD_JMP, s2, 0)
+        g.arg[s2] = s2 + 1
+        g.arg2[s2] = len(g.op)
+        if lazy:
+            g.arg[s2] = len(g.op)
+            g.arg2[s2] = s2 + 1
+        g.pos[0] = after
+        return
+    var splits: [Int] = make_array(0, 0)
+    var o = n
+    while o < m:
+        var sp2 = adv_emit(g, AD_SPLIT, 0, 0)
+        push(splits, sp2)
+        g.pos[0] = atomStart
+        adv_atom(g)
+        o = o + 1
+    var q = 0
+    while q < len(splits):
+        g.arg[splits[q]] = splits[q] + 1
+        g.arg2[splits[q]] = len(g.op)
+        if lazy:
+            g.arg[splits[q]] = len(g.op)
+            g.arg2[splits[q]] = splits[q] + 1
+        q = q + 1
+    g.pos[0] = after
+
+// --- matching ---
+
+// AdvM is the matcher state shared by the recursive search.
+struct AdvM:
+    g: AdvCg
+    s: Str
+    caps: [Int]
+    steps: [Int]
+
+// adv_bt matches from pc at pos; returns the end position or -1.
+dfn adv_bt(m: AdvM, pc: Int, pos: Int) -> Int:
+    m.steps[0] = m.steps[0] - 1
+    if m.steps[0] <= 0:
+        return 0 - 1
+    if pc < 0 or pc >= len(m.g.op):
+        return 0 - 1
+    var op = m.g.op[pc]
+    if op == AD_CHAR:
+        if pos < len(m.s) and adv_eq(m.s[pos], m.g.arg[pc], m.g.arg2[pc]):
+            return adv_bt(m, pc + 1, pos + 1)
+        return 0 - 1
+    if op == AD_ANY:
+        if pos < len(m.s) and m.s[pos] != 10:
+            return adv_bt(m, pc + 1, pos + 1)
+        return 0 - 1
+    if op == AD_CLASS:
+        if pos < len(m.s) and adv_class_has(m.g.cls[m.g.arg[pc]], m.s[pos], m.g.clsI[m.g.arg[pc]]):
+            return adv_bt(m, pc + 1, pos + 1)
+        return 0 - 1
+    if op == AD_SPLIT:
+        var e = adv_bt(m, m.g.arg[pc], pos)
+        if e >= 0:
+            return e
+        return adv_bt(m, m.g.arg2[pc], pos)
+    if op == AD_JMP:
+        return adv_bt(m, m.g.arg[pc], pos)
+    if op == AD_SAVE:
+        var slot = m.g.arg[pc]
+        var old = m.caps[slot]
+        m.caps[slot] = pos
+        var e2 = adv_bt(m, pc + 1, pos)
+        if e2 >= 0:
+            return e2
+        m.caps[slot] = old
+        return 0 - 1
+    if op == AD_MATCH:
+        return pos
+    if op == AD_BOL:
+        if pos == 0:
+            return adv_bt(m, pc + 1, pos)
+        return 0 - 1
+    if op == AD_EOL:
+        if pos == len(m.s):
+            return adv_bt(m, pc + 1, pos)
+        return 0 - 1
+    if op == AD_WORDB or op == AD_NWORDB:
+        var before = false
+        if pos > 0:
+            before = adv_is_word(m.s[pos - 1])
+        var after = false
+        if pos < len(m.s):
+            after = adv_is_word(m.s[pos])
+        var atb = before != after
+        if op == AD_NWORDB:
+            atb = not atb
+        if atb:
+            return adv_bt(m, pc + 1, pos)
+        return 0 - 1
+    if op == AD_BREF:
+        var gi = m.g.arg[pc]
+        if gi * 2 + 1 >= len(m.caps):
+            return 0 - 1
+        var gs = m.caps[gi * 2]
+        var ge = m.caps[gi * 2 + 1]
+        if gs < 0 or ge < 0 or ge < gs:
+            return 0 - 1
+        var blen = ge - gs
+        if pos + blen > len(m.s):
+            return 0 - 1
+        if slice(m.s, pos, pos + blen) == slice(m.s, gs, ge):
+            return adv_bt(m, pc + 1, pos + blen)
+        return 0 - 1
+    if op == AD_LA or op == AD_NLA:
+        var saved = adv_caps_copy(m.caps)
+        var e3 = adv_bt(m, m.g.arg2[pc], pos)
+        if op == AD_LA:
+            if e3 >= 0:
+                return adv_bt(m, m.g.arg[pc], pos)
+        else:
+            if e3 < 0:
+                return adv_bt(m, m.g.arg[pc], pos)
+        adv_caps_restore(m.caps, saved)
+        return 0 - 1
+    if op == AD_LB or op == AD_NLB:
+        var saved2 = adv_caps_copy(m.caps)
+        var hit = false
+        var st = pos
+        while st >= 0 and not hit:
+            if adv_bt(m, m.g.arg2[pc], st) == pos:
+                hit = true
+            st = st - 1
+        if op == AD_LB:
+            if hit:
+                return adv_bt(m, m.g.arg[pc], pos)
+        else:
+            if not hit:
+                return adv_bt(m, m.g.arg[pc], pos)
+        adv_caps_restore(m.caps, saved2)
+        return 0 - 1
+    if op == AD_LEND:
+        return pos
+    return 0 - 1
+
+dfn adv_eq(a: Int, b: Int, fold: Int) -> Bool:
+    if fold != 0:
+        return adv_lower(a) == adv_lower(b)
+    return a == b
+
+dfn adv_is_word(c: Int) -> Bool:
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+
+dfn adv_caps_copy(caps: [Int]) -> [Int]:
+    var out: [Int] = make_array(0, 0)
+    var i = 0
+    while i < len(caps):
+        push(out, caps[i])
+        i = i + 1
+    return out
+
+dfn adv_caps_restore(caps: [Int], saved: [Int]) -> Unit:
+    var i = 0
+    while i < len(caps) and i < len(saved):
+        caps[i] = saved[i]
+        i = i + 1
+
+// adv_compile builds the program for pat.
+dfn adv_compile(pat: Str) -> AdvCg:
+    var g = adv_new(pat)
+    adv_emit(g, AD_SAVE, 0, 0)
+    adv_alt(g)
+    if adv_peek(g) != 0 - 1:
+        g.err[0] = 1
+    adv_emit(g, AD_SAVE, 1, 0)
+    adv_emit(g, AD_MATCH, 0, 0)
+    return g
+
+// adv_run_at tries one start position.
+dfn adv_run_at(g: AdvCg, s: Str, start: Int) -> AdvMatch:
+    var caps = make_array(g.ngroups[0] * 2, 0 - 1)
+    var m = AdvM(g, s, caps, make_array(1, AdVM_STEPS))
+    var e = adv_bt(m, 0, start)
+    if e < 0:
+        return adv_none()
+    return AdvMatch(true, caps[0], e, caps, g.names, s)
+
+// adv_match finds the leftmost match of pat in s.
+dfn adv_match(pat: Str, s: Str) -> AdvMatch:
+    return adv_match_at(pat, s, 0)
+
+// adv_match_at finds the leftmost match of pat in s at or after from.
+dfn adv_match_at(pat: Str, s: Str, from: Int) -> AdvMatch:
+    var g = adv_compile(pat)
+    if g.err[0] != 0:
+        return adv_none()
+    var i = from
+    while i <= len(s):
+        var m = adv_run_at(g, s, i)
+        if m.ok:
+            return m
+        i = i + 1
+    return adv_none()
+
+// adv_find_all returns every non-overlapping match as flat start,end pairs.
+dfn adv_find_all(pat: Str, s: Str) -> [Int]:
+    var out: [Int] = make_array(0, 0)
+    var i = 0
+    while i <= len(s):
+        var m = adv_match_at(pat, s, i)
+        if not m.ok:
+            return out
+        push(out, m.start)
+        push(out, m.end)
+        if m.end == m.start:
+            i = m.start + 1
+        else:
+            i = m.end
+    return out
+
+// adv_group_text returns the text of capture group n ("" when unset).
+dfn adv_group_text(m: AdvMatch, n: Int) -> Str:
+    if not m.ok or n * 2 + 1 >= len(m.caps):
+        return ""
+    var a = m.caps[n * 2]
+    var b = m.caps[n * 2 + 1]
+    if a < 0 or b < a:
+        return ""
+    return slice(m.src, a, b)
+
+// adv_replace replaces every match with repl; $0..$9 and ${name} expand to
+// capture groups, $$ is a literal dollar.
+dfn adv_replace(pat: Str, s: Str, repl: Str) -> Str:
+    var g = adv_compile(pat)
+    if g.err[0] != 0:
+        return s
+    var out = ""
+    var i = 0
+    var last = 0
+    while i <= len(s):
+        var m = adv_run_at(g, s, i)
+        if m.ok:
+            out = out + slice(s, last, m.start) + adv_expand(repl, m, s)
+            last = m.end
+            if m.end == m.start:
+                i = m.start + 1
+            else:
+                i = m.end
+        else:
+            i = i + 1
+    return out + slice(s, last, len(s))
+
+dfn adv_expand(repl: Str, m: AdvMatch, s: Str) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(repl):
+        var c = repl[i]
+        if c == 36 and i + 1 < len(repl):
+            var d = repl[i + 1]
+            if d >= 48 and d <= 57:
+                var gn = d - 48
+                if gn * 2 + 1 < len(m.caps):
+                    var a = m.caps[gn * 2]
+                    var b = m.caps[gn * 2 + 1]
+                    if a >= 0 and b >= a:
+                        out = out + slice(s, a, b)
+                i = i + 2
+            else:
+                if d == 123:
+                    var close = i + 2
+                    while close < len(repl) and repl[close] != 125:
+                        close = close + 1
+                    var name = slice(repl, i + 2, close)
+                    var k = 0
+                    while k < len(m.names):
+                        if m.names[k] == name and k * 2 + 1 < len(m.caps):
+                            var a2 = m.caps[k * 2]
+                            var b2 = m.caps[k * 2 + 1]
+                            if a2 >= 0 and b2 >= a2:
+                                out = out + slice(s, a2, b2)
+                        k = k + 1
+                    i = close + 1
+                else:
+                    out = out + str_from_bytes([c])
+                    i = i + 1
+        else:
+            out = out + str_from_bytes([c])
+            i = i + 1
+    return out
