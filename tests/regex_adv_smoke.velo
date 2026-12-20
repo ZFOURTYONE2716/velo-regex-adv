@@ -1,5 +1,5 @@
 // regex-adv behavior on the documented syntax: spans, captures, replace.
-import "../src/regex_adv.velo"
+import "../src/regex-adv.velo"
 
 dfn show(m: AdvMatch) -> Str:
     if not m.ok:
