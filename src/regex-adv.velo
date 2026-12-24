@@ -1,4 +1,4 @@
-// Advanced regular expressions for Velocode: a backtracking engine with
+// Advanced regular expressions for Velocodex: a backtracking engine with
 // capture groups, lazy quantifiers, lookaround and backreferences.
 //
 // Syntax (a superset of std:regex):

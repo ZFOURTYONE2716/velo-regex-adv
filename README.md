@@ -1,6 +1,6 @@
 # regex-adv
 
-Advanced regular expressions for Velocode: a backtracking engine with
+Advanced regular expressions for Velocodex: a backtracking engine with
 capture groups, lazy quantifiers, lookaround and backreferences, in pure
 Velo.
 
@@ -68,12 +68,12 @@ without captures - it is linear time.
 
 ## Requirements
 
-Velocode with the standard library.
+Velocodex with the standard library.
 
 ## Testing
 
 ```sh
-velocode run tests/regex_adv_smoke.velo
+velocodex run tests/regex_adv_smoke.velo
 ```
 
 The smoke test covers spans, captures, replacement, greedy and lazy
