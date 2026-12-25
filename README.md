@@ -26,7 +26,7 @@ a step budget.
 ```toml
 # your project's velo.toml
 [dependencies]
-regex-adv = "github:ZFOURTYONE2716/velo-regex-adv"
+regex-adv = "github:velocodex-dev/velo-regex-adv"
 ```
 
 ## Quick start
